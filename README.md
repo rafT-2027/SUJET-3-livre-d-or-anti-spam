@@ -1,9 +1,11 @@
-# Mur de messages
+# Livre d'or anti-spam
+
+![Capture du site](capture.png)
 
 Application décentralisée sur Sepolia : publier un message en payant 0,001 ETH de test minimum.
 Les messages sont publics et définitifs. Le propriétaire du contrat retire les sommes collectées.
 
-**Contrat sur Sepolia :** `0x...` (adresse à compléter)
+**Contrat sur Sepolia :** `0x47D3b7F7b5b849abeD16E8e89987d7522965E2ac`
 
 ## Lancer le projet
 1. MetaMask sur le réseau Sepolia, avec un peu d'ETH de test.
