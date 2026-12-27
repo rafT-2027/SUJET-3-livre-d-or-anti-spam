@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mur de messages</title>
+<style>
+  :root { --bg:#f4f1ea; --card:#fff; --ink:#1f2328; --muted:#626a73; --line:#ddd6c8; --accent:#1d5c63; --warn-bg:#fff1d6; --warn:#8a4b00; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#15181b; --card:#1e2327; --ink:#e9e6df; --muted:#9aa3ab; --line:#343b41; --accent:#62b6bd; --warn-bg:#3a2a0c; --warn:#ffce7a; }
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:16px/1.5 system-ui,sans-serif; }
+  main { max-width:640px; margin:auto; padding:24px 16px 48px; }
+  h1 { margin:0; font-size:1.8rem; } h2 { font-size:1.15rem; margin:28px 0 10px; }
+  .muted { color:var(--muted); font-size:.875rem; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; margin-top:12px; }
+  .warn { background:var(--warn-bg); color:var(--warn); border:2px solid currentColor; border-radius:10px; padding:12px 14px; margin-top:16px; }
+  textarea { width:100%; min-height:90px; font:inherit; color:inherit; background:transparent; border:1px solid var(--line); border-radius:8px; padding:10px; resize:vertical; }
+  button { font:inherit; cursor:pointer; border:1px solid var(--accent); border-radius:8px; padding:7px 14px; background:var(--accent); color:var(--card); }
+  button.ghost { background:transparent; color:var(--accent); }
+  button:disabled { opacity:.45; cursor:default; }
+  .row { display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; margin-top:10px; }
+  .text { white-space:pre-wrap; overflow-wrap:anywhere; margin:8px 0; }
+  .over { color:#d33; font-weight:600; }
+  #status { margin-top:12px; min-height:1.5em; overflow-wrap:anywhere; }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Mur de messages</h1>
+  <p class="muted">Laissez une trace sur la blockchain pour 0,001 ETH de test (réseau <span id="network"></span>).</p>
+
+  <div class="warn" role="note">
+    <strong>⚠ Tout est public et définitif.</strong><br>
+    Ne publiez jamais d'informations personnelles (nom, adresse, téléphone, e-mail, mot de passe, clé privée…),
+    ni sur vous ni sur quelqu'un d'autre. Un message ne peut être ni modifié ni effacé.
+  </div>
+
+  <div class="row">
+    <span class="muted" id="account">Portefeuille non connecté</span>
+    <button id="connect" class="ghost">Connecter MetaMask</button>
+  </div>
+
+  <form id="form" class="card">
+    <label for="text"><strong>Votre message</strong></label>
+    <textarea id="text" required></textarea>
+    <div class="muted" id="counter">0 / 280 octets</div>
+    <label class="muted"><input type="checkbox" id="agree" required>
+      Je confirme que ce message ne contient aucune information personnelle.</label>
+    <div class="row">
+      <span class="muted">Coût : 0,001 ETH + frais de gas</span>
+      <button id="send" disabled>Publier</button>
+    </div>
+  </form>
+  <div id="status" role="status"></div>
+
+  <section id="admin" class="card" hidden>
+    <strong>Espace propriétaire</strong>
+    <div class="row"><span id="balance"></span><button id="withdraw">Retirer les fonds</button></div>
+  </section>
+
+  <div class="row"><h2>Messages (<span id="count">…</span>)</h2><button id="refresh" class="ghost">Actualiser</button></div>
+  <div id="list"></div>
+  <div class="row">
+    <button id="newer" class="ghost" disabled>← Plus récents</button>
+    <span class="muted" id="pageInfo"></span>
+    <button id="older" class="ghost" disabled>Plus anciens →</button>
+  </div>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/ethers@6.13.5/dist/ethers.umd.min.js" integrity="sha384-NRAZj94DQk3dgtsOZzVYHbYVV1DFkF5QhL5RRxF0ILZLi6OQ7CsMlun748D42JbO" crossorigin="anonymous"></script>
+<script src="config.js"></script>
+<script>
+const ABI = [
+  "function owner() view returns (address)",
+  "function messageCount() view returns (uint256)",
+  "function getMessages(uint256 before, uint256 limit, address viewer) view returns (tuple(address author, uint64 timestamp, uint32 likes, string text)[] page, bool[] liked, uint256 end)",
+  "function postMessage(string text) payable",
+  "function like(uint256 id)",
+  "function withdraw()",
+  "error NotOwner()", "error PaymentTooLow()", "error EmptyMessage()", "error MessageTooLong()",
+  "error UnknownMessage()", "error AlreadyLiked()", "error NothingToWithdraw()", "error WithdrawFailed()"
+];
+const PAGE_SIZE = 10, MAX_BYTES = 280;
+const ERRORS = {
+  NotOwner: "Réservé au propriétaire.", PaymentTooLow: "Paiement insuffisant.",
+  EmptyMessage: "Le message est vide.", MessageTooLong: "Message trop long.",
+  AlreadyLiked: "Vous avez déjà aimé ce message.", NothingToWithdraw: "Aucun fonds à retirer."
+};
+const $ = (id) => document.getElementById(id);
+const cfg = window.CONFIG;
+let reader, writer, account = null, page = 0, total = 0, busy = false, loadId = 0;
+
+const status = (text) => { $("status").textContent = text; };
+const byteLength = (s) => new TextEncoder().encode(s).length;
+const short = (a) => a.slice(0, 6) + "…" + a.slice(-4);
+const explain = (e) =>
+  e.code === "ACTION_REJECTED" ? "Transaction annulée." :
+  ERRORS[e.revert?.name] || "Erreur : " + (e.shortMessage || e.message);
+
+function updateForm() {
+  const n = byteLength($("text").value);
+  $("counter").textContent = `${n} / ${MAX_BYTES} octets (les accents et emojis comptent davantage)`;
+  $("counter").classList.toggle("over", n > MAX_BYTES);
+  $("send").disabled = busy || !writer || !$("text").value.trim() || n > MAX_BYTES;
+}
+
+// Crée un élément avec textContent : le texte d'un message n'est jamais interprété comme du HTML.
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+async function load() {
+  const current = ++loadId;
+  try {
+    const count = Number(await reader.messageCount());
+    const maxPage = Math.max(0, Math.ceil(count / PAGE_SIZE) - 1);
+    const wanted = Math.min(page, maxPage);
+    const [messages, liked, end] = await reader.getMessages(
+      count - wanted * PAGE_SIZE, PAGE_SIZE, account || ethers.ZeroAddress);
+    if (current !== loadId) return; // une lecture plus récente est en cours
+    total = count; page = wanted;
+
+    $("list").replaceChildren(...messages.map((m, i) => {
+      const id = Number(end) - 1 - i;
+      const card = el("article", "card");
+      const author = el("div", "muted",
+        `${short(m.author)} · ${new Date(Number(m.timestamp) * 1000).toLocaleString("fr-FR")}`);
+      author.title = m.author;
+      const button = el("button", "ghost", `♥ ${m.likes}`);
+      button.disabled = busy || !writer || liked[i];
+      button.title = liked[i] ? "Déjà aimé" : writer ? "J'aime" : "Connectez-vous pour aimer";
+      button.setAttribute("aria-label", `J'aime (${m.likes})`);
+      button.onclick = () => send(() => writer.like(id));
+      card.append(author, el("p", "text", m.text), button);
+      return card;
+    }));
+    if (!count) $("list").append(el("p", "muted", "Aucun message pour l'instant. Soyez le premier !"));
+
+    $("count").textContent = total;
+    $("pageInfo").textContent = `Page ${page + 1} / ${maxPage + 1}`;
+    $("newer").disabled = page === 0;
+    $("older").disabled = page >= maxPage;
+
+    const isOwner = account && account === await reader.owner();
+    $("admin").hidden = !isOwner;
+    if (isOwner) {
+      const balance = await reader.runner.getBalance(cfg.address);
+      $("balance").textContent = `Collecté : ${ethers.formatEther(balance)} ETH`;
+      $("withdraw").disabled = busy || balance === 0n;
+    }
+  } catch (e) {
+    status("Impossible de lire le contrat. " + explain(e));
+  }
+}
+
+async function send(action) {
+  if (busy) return false;
+  busy = true; updateForm();
+  let ok = false;
+  try {
+    status("Confirmez la transaction dans MetaMask…");
+    const tx = await action();
+    status("Transaction envoyée, en attente de confirmation…");
+    await tx.wait();
+    status("✓ Transaction confirmée.");
+    ok = true;
+  } catch (e) {
+    status(explain(e));
+  }
+  busy = false; updateForm();
+  await load();
+  return ok;
+}
+
+async function connect() {
+  if (!window.ethereum) return status("MetaMask n'est pas installé : vous pouvez lire, mais pas publier.");
+  try {
+    await window.ethereum.request({ method: "eth_requestAccounts" });
+    const chainId = "0x" + cfg.chainId.toString(16);
+    try {
+      await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId }] });
+    } catch (e) {
+      if (e.code !== 4902) throw e; // 4902 : réseau inconnu de MetaMask
+      await window.ethereum.request({ method: "wallet_addEthereumChain", params: [{
+        chainId, chainName: cfg.chainName, rpcUrls: [cfg.rpcUrl],
+        nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 }
+      }] });
+    }
+    const signer = await new ethers.BrowserProvider(window.ethereum).getSigner();
+    account = await signer.getAddress();
+    writer = new ethers.Contract(cfg.address, ABI, signer);
+    $("account").textContent = "Connecté : " + short(account);
+    $("connect").hidden = true;
+    status("");
+    updateForm();
+    await load();
+  } catch (e) {
+    status("Connexion impossible. " + explain(e));
+  }
+}
+
+$("network").textContent = cfg.chainName;
+$("text").oninput = updateForm;
+$("connect").onclick = connect;
+$("refresh").onclick = load;
+$("newer").onclick = () => { page--; load(); };
+$("older").onclick = () => { page++; load(); };
+$("withdraw").onclick = () => send(() => writer.withdraw());
+$("form").onsubmit = async (event) => {
+  event.preventDefault();
+  const text = $("text").value.trim();
+  page = 0;
+  if (await send(() => writer.postMessage(text, { value: ethers.parseEther("0.001") }))) {
+    $("form").reset(); updateForm();
+  }
+};
+window.ethereum?.on?.("accountsChanged", () => location.reload());
+window.ethereum?.on?.("chainChanged", () => location.reload());
+
+updateForm();
+if (!ethers.isAddress(cfg.address)) {
+  status("Aucun contrat configuré : déployez-le puis renseignez son adresse dans config.js.");
+  $("connect").disabled = true;
+} else {
+  reader = new ethers.Contract(cfg.address, ABI, new ethers.JsonRpcProvider(cfg.rpcUrl));
+  load();
+}
+</script>
+</body>
+</html>
